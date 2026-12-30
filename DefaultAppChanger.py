@@ -3,15 +3,19 @@ import sys
 import re
 import shutil
 import logging
+import plistlib
+import subprocess
+from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QGroupBox, QScrollArea,
-    QComboBox, QCheckBox, QPushButton, QMessageBox, QGridLayout
+    QComboBox, QCheckBox, QPushButton, QMessageBox, QGridLayout, QFileDialog,
+    QFileIconProvider
 )
 from PyQt6.QtGui import QFont
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import Qt, QFileInfo, QSettings
 
 
 APP_FOLDER = "/Applications"
@@ -30,82 +34,56 @@ CATEGORIES = {
 
 pattern = r'(text|edit|code|note|studio|ide|vim|charm|emacs|cursor|markdown|zed)'
 
+def get_appid(path):
+    if path.suffix.lower() != ".app":
+        return None
+    try:
+        with (path / "Contents/Info.plist").open("rb") as file:
+            info = plistlib.load(file)
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError):
+        return None
+    appid = info.get("CFBundleIdentifier") if isinstance(info, dict) else None
+    return appid.strip() if isinstance(appid, str) else None
+
+
 def app_list():
-    """
-    获取 /Applications 和 /System/Applications 中的所有应用程序名称
-    Returns:
-        list -- 排序后的应用程序列表
-    """
-    app_list = {}
-    user_app_list = os.listdir(APP_FOLDER)
-    for app in user_app_list:
-        if app.endswith('.app') and not app.startswith('.'):
-            icon = get_icon(APP_FOLDER, app)
-            app_list.update({app: icon})
-    all_app_list = os.listdir(SYSTEM_APP_FOLDER)
-    for app in all_app_list:
-        if app.endswith('.app') and not app.startswith('.'):
-            icon = get_icon(SYSTEM_APP_FOLDER, app)
-            app_list.update({app: icon})
-
-    # 过滤掉不需要的应用程序
-    app_list = {app: icon for app, icon in app_list.items() if re.search(pattern, app, re.IGNORECASE)}
-    app_list = dict(sorted(app_list.items()))
-
-    return app_list
-
-
-def get_appid(app):
-    cmd = "osascript -e 'id of app \"" + app + "\"'"
-    resp = os.popen(cmd).read().splitlines()
-    resp = resp[0] if len(resp) > 0 else None
-    return resp
+    apps = {}
+    for folder in (APP_FOLDER, SYSTEM_APP_FOLDER):
+        for path in Path(folder).glob("*.app"):
+            if path.name.startswith(".") or not re.search(pattern, path.name, re.IGNORECASE):
+                continue
+            appid = get_appid(path)
+            if appid:
+                apps.setdefault(appid, path)
+    return apps
 
 
 def duti(duti_app, appid, ext):
-    resp = os.system(f"{duti_app} -s " + appid + " " + ext + " all")
-    return True if resp == 0 else False
-
-def get_icon(app_dir, app_name):
-    app_path = os.path.join(app_dir, app_name)
-    icon_path_folder = os.path.join(app_path, 'Contents/Resources')
-    if os.path.exists(icon_path_folder):
-        for i in os.listdir(icon_path_folder):
-            if i.endswith('.icns'):
-                icon_path = os.path.join(icon_path_folder, i)
-                return QIcon(icon_path)
-
-    # 如果没有找到 .icns 文件，返回默认图标
-    return QIcon()
+    return subprocess.run([duti_app, "-s", appid, ext, "all"]).returncode == 0
 
 
-
-def modify(duti_app, selected_app, selected_items) -> None:
-    """
-    将选中的文件打开方式更改为选定的app
-    Args:
-        selected_app (str): 选定的应用程序名称
-        selected_items (list): 选中的文件类型列表
-    """
-    appid = get_appid(selected_app)
+def modify(duti_app, appid, selected_items):
     failed = []
-    if appid is None:
-        logging.error(f"无法获取应用程序 {selected_app} 的应用ID")
-        failed.append(f"无法获取应用程序 {selected_app} 的应用ID")
-
     for item in selected_items:
         if not duti(duti_app, appid, item):
-            logging.error(f"无法将 {item} 的打开方式更改为 {selected_app}")
+            logging.error(f"无法将 {item} 的打开方式更改为 {appid}")
             failed.append(item)
         else:
-            logging.info(f"{item} 的打开方式已更改为 {selected_app}")
+            logging.info(f"{item} 的打开方式已更改为 {appid}")
     return failed
 
 
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.apps = app_list()
+        self.settings = QSettings("DefaultAppsChanger", "DefaultAppsChanger")
+        self.auto_apps = app_list()
+        self.manual_apps = {}
+        for saved_path in self.settings.value("manualApps", [], type=list):
+            path = Path(saved_path)
+            appid = get_appid(path)
+            if appid and appid not in self.auto_apps:
+                self.manual_apps[appid] = path
         self.checkboxes = {}         # 子项: QCheckBox
         self.group_checkboxes = {}   # 类别: QCheckBox
         self.duti_app = self.check_duti()
@@ -120,11 +98,14 @@ class MainWindow(QWidget):
         hbox = QHBoxLayout()
         hbox.addWidget(QLabel("应用选择："))
         self.app_list_cb = QComboBox()
-        for app, icon in self.apps.items():
-            self.app_list_cb.addItem(icon, app)
-        # self.app_list_cb.addItems(self.apps)
-        self.app_list_cb.setCurrentText("TextEdit.app")  # 默认选择 TextEdit
-        hbox.addWidget(self.app_list_cb)
+        hbox.addWidget(self.app_list_cb, 1)
+        add_button = QPushButton("添加应用…")
+        add_button.clicked.connect(self.add_app)
+        hbox.addWidget(add_button)
+        self.remove_button = QPushButton("移除")
+        self.remove_button.setToolTip("仅从列表移除手动添加的应用，不会卸载应用")
+        self.remove_button.clicked.connect(self.remove_app)
+        hbox.addWidget(self.remove_button)
         layout.addLayout(hbox)
 
         # 滚动区域
@@ -178,6 +159,54 @@ class MainWindow(QWidget):
         layout.addWidget(self.applyButton)
 
         self.setLayout(layout)
+        self.app_list_cb.currentIndexChanged.connect(self.update_app_buttons)
+        self.refresh_apps()
+
+    def refresh_apps(self, selected_id="com.apple.TextEdit"):
+        apps = {**self.auto_apps, **self.manual_apps}
+        icons = QFileIconProvider()
+        combo = self.app_list_cb
+        combo.clear()
+        for appid, path in sorted(apps.items(), key=lambda item: item[1].name.casefold()):
+            label = path.name
+            if combo.findText(label) >= 0:
+                label = f"{label} ({appid})"
+            combo.addItem(icons.icon(QFileInfo(str(path))), label, appid)
+            combo.setItemData(combo.count() - 1, str(path), Qt.ItemDataRole.ToolTipRole)
+        index = combo.findData(selected_id)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+        self.update_app_buttons()
+
+    def update_app_buttons(self):
+        self.remove_button.setEnabled(self.app_list_cb.currentData() in self.manual_apps)
+        self.update_apply_button_state()
+
+    def save_manual_apps(self):
+        self.settings.setValue("manualApps", [str(path) for path in self.manual_apps.values()])
+
+    def add_app(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "添加应用", APP_FOLDER, "应用程序 (*.app)")
+        if not filename:
+            return
+        path = Path(filename)
+        appid = get_appid(path)
+        if not appid:
+            QMessageBox.warning(self, "无法添加", "无法读取应用标识，请选择有效的 .app 应用程序。")
+            return
+        if appid in self.auto_apps or self.manual_apps.get(appid) == path:
+            self.app_list_cb.setCurrentIndex(self.app_list_cb.findData(appid))
+            return
+        self.manual_apps[appid] = path
+        self.save_manual_apps()
+        self.refresh_apps(appid)
+
+    def remove_app(self):
+        appid = self.app_list_cb.currentData()
+        if appid in self.manual_apps:
+            del self.manual_apps[appid]
+            self.save_manual_apps()
+            self.refresh_apps()
 
     def make_toggle_category(self, category):
         def toggle(state):
@@ -200,7 +229,7 @@ class MainWindow(QWidget):
 
     def update_apply_button_state(self):
         any_checked = any(cb.isChecked() for cb in self.checkboxes.values())
-        self.applyButton.setEnabled(any_checked)
+        self.applyButton.setEnabled(any_checked and self.app_list_cb.currentIndex() >= 0)
 
     def check_duti(self):
         is_bundled = hasattr(sys, '_MEIPASS')
@@ -222,9 +251,13 @@ class MainWindow(QWidget):
 
 
     def apply(self):
-        selected_app = self.app_list_cb.currentText()
+        appid = self.app_list_cb.currentData()
+        path = self.manual_apps.get(appid) or self.auto_apps.get(appid)
+        if not path or get_appid(path) != appid:
+            QMessageBox.warning(self, "应用不可用", "所选应用已移动或无法读取，请重新选择应用。")
+            return
         selected_types = [name for name, cb in self.checkboxes.items() if cb.isChecked()]
-        failed = modify(self.duti_app, selected_app, selected_types)
+        failed = modify(self.duti_app, appid, selected_types)
         if not failed:
             QMessageBox.information(self, "成功", "所有类型设置成功！")
         else:
